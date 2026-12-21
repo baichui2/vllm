@@ -147,6 +147,7 @@ def _store_metadata(
     src_block_id: int = 0,
     dst_spec: LoadStoreSpec | None = None,
     jobs_to_flush: set[int] | None = None,
+    write_step: int | None = None,
 ) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={},
@@ -157,6 +158,7 @@ def _store_metadata(
                     [src_block_id], group_sizes=(1,), block_indices=(0,)
                 ),
                 dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
+                write_step=write_step,
             )
         },
         jobs_to_flush=jobs_to_flush,
@@ -1103,7 +1105,7 @@ def test_flushed_loads_are_fenced_before_current_stores(
     worker, _ = _make_worker(_kv_cache_config(1))
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
-    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
         events.append(("submit", job_id)) or True
     )
     worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
@@ -1226,3 +1228,35 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+def test_handle_preemptions_orders_flushed_stores_by_write_step():
+    """Flushed stores are submitted from oldest write_step to newest (None last)."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    assert worker.worker is not None
+    jobs = {
+        jid: _store_metadata(jid, src_block_id=idx, write_step=ws).store_jobs[jid]
+        for idx, (jid, ws) in enumerate([(10, None), (11, 5), (12, 1)])
+    }
+    worker.handle_preemptions(
+        OffloadingConnectorMetadata(
+            load_jobs={}, store_jobs=jobs, jobs_to_flush={10, 11, 12}, step=6
+        )
+    )
+    submitted = [
+        (call.args[0], call.kwargs.get("write_step"))
+        for call in worker.worker.submit_store.call_args_list
+    ]
+    assert submitted == [(12, 1), (11, 5), (10, None)]
+
+
+def test_prepare_store_kv_records_compute_step_on_writers_only():
+    """Only writer workers record compute-step markers in prepare_store_kv."""
+    writer, _ = _make_worker(_kv_cache_config(1))
+    non_writer, _ = _make_worker(_kv_cache_config(1), replicated_layout=True, rank=1)
+    assert writer.worker is not None and non_writer.worker is not None
+    meta = OffloadingConnectorMetadata(load_jobs={}, store_jobs={}, step=6)
+    writer.prepare_store_kv(meta)
+    non_writer.prepare_store_kv(meta)
+    writer.worker.record_compute_step.assert_called_once_with(6)
+    non_writer.worker.record_compute_step.assert_not_called()

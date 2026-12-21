@@ -183,11 +183,43 @@ class _StoreJobSink:
     """The store-job intake of one handler in one scheduler step."""
 
     def __init__(
-        self, scheduler: "OffloadingConnectorScheduler", trigger: StoreTrigger
+        self,
+        scheduler: "OffloadingConnectorScheduler",
+        trigger: StoreTrigger,
+        *,
+        step: int = 0,
+        step_written_blocks: set[int] | None = None,
     ):
         self._scheduler = scheduler
         self._trigger = trigger
+        self._step = step
+        self._step_written_blocks = step_written_blocks or set()
         self.jobs: dict[int, TransferJob] = {}
+
+    def _resolve_write_step(
+        self, req_id: ReqId, src_spec: GPULoadStoreSpec
+    ) -> int | None:
+        if self._step == 0:
+            return None
+        pre_forward = (
+            self._trigger is StoreTrigger.ON_PREEMPTION
+            or self._scheduler._req_status[req_id].req.is_finished()
+        )
+        block_write_step = self._scheduler._block_write_step
+        max_step = 0
+        for bid in src_spec.block_ids.tolist():
+            if bid == 0:
+                continue
+            step = (
+                self._step
+                if not pre_forward and bid in self._step_written_blocks
+                else block_write_step.get(bid)
+            )
+            if step is None:
+                return None
+            if step > max_step:
+                max_step = step
+        return max_step or None
 
     def prepare_store(
         self,
@@ -231,6 +263,7 @@ class _StoreJobSink:
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
     ) -> None:
+        write_step = self._resolve_write_step(req_id, src_spec)
         job_id = self._scheduler._track_store_job(
             req_id,
             keys,
@@ -239,7 +272,10 @@ class _StoreJobSink:
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
         self.jobs[job_id] = TransferJob(
-            req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
+            req_id=req_id,
+            src_spec=src_spec,
+            dst_spec=dst_spec,
+            write_step=write_step,
         )
 
 
@@ -376,6 +412,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # protected by their ref_cnt) and for sliding window blocks (which can
         # be freed before a request finishes).
         self._block_id_to_pending_jobs: dict[int, set[int]] = {}
+        # Monotonic scheduler step ID and last write step per GPU block ID.
+        # Cleared on reset_cache() so post-reset stores reusing CPU chunks wait
+        # on the compute stream (including any reset-flushed load fence).
+        self._step: int = 0
+        self._block_write_step: dict[int, int] = {}
+        spec_cfg = vllm_config.speculative_config
+        self._has_speculative: bool = spec_cfg is not None and bool(
+            spec_cfg.num_speculative_tokens
+        )
+        self._num_lookahead_tokens: int = vllm_config.num_lookahead_tokens
 
         self._events_tracker = OffloadingEventsTracker(
             spec.kv_events_config,
@@ -1892,9 +1938,48 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # The step is over: hand the manager back.
             self._release_step()
 
+    def _collect_step_written_blocks(
+        self, scheduler_output: SchedulerOutput
+    ) -> set[int]:
+        """Collect all physical GPU block IDs that this step may write."""
+        written = set(self._current_batch_write_candidate_block_ids)
+        for req_id, num_sched in scheduler_output.num_scheduled_tokens.items():
+            if num_sched <= 0:
+                continue
+            req_status = self._req_status.get(req_id)
+            if req_status is None:
+                continue
+            req = req_status.req
+            # Under async speculative decoding, num_computed_tokens can be
+            # optimistically ahead by up to num_in_flight_tokens; step back so
+            # rejected-draft rewrites are conservatively attributed to this step.
+            start_tok = (
+                max(0, req.num_computed_tokens - req.num_in_flight_tokens)
+                if self._has_speculative
+                else req.num_computed_tokens
+            )
+            end_tok = req.num_computed_tokens + num_sched + self._num_lookahead_tokens
+            for group_config, group_state in zip(
+                self.config.kv_group_configs, req_status.group_states
+            ):
+                block_ids = group_state.block_ids
+                if not block_ids:
+                    continue
+                tokens_per_block = group_config.tokens_per_block
+                start_blk = start_tok // tokens_per_block
+                end_blk = min(len(block_ids), cdiv(end_tok, tokens_per_block))
+                for bid in block_ids[start_blk:end_blk]:
+                    if bid != 0:
+                        written.add(bid)
+        return written
+
     def _build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        step: int | None = None
+        if self.access_mode.can_write:
+            self._step += 1
+            step = self._step
         # Every step reaches here, including the empty steps a held fence
         # keeps the engine taking when no request is left.
         if (
@@ -1908,6 +1993,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 _RESET_FENCE_WARN_S,
             )
         self._update_req_states(scheduler_output)
+        step_written_blocks = (
+            self._collect_step_written_blocks(scheduler_output)
+            if step is not None
+            else set()
+        )
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
@@ -1946,15 +2036,23 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
 
         store_jobs: dict[int, TransferJob] = {}
-        if self._offloading_enabled and self.access_mode.can_write:
-            # Chunks skipped while offloading was off are still offered:
-            # stored indices have not moved. A manager that cannot write is
-            # offered no chunks, so it issues no store, and no GPU block is
-            # fenced for a transfer that would never happen.
-            for handler in self._store_handlers.values():
-                sink = _StoreJobSink(self, handler.trigger)
-                handler.build_store_jobs(scheduler_output, self._req_status, sink)
-                store_jobs |= sink.jobs
+        if step is not None:
+            if self._offloading_enabled:
+                # Chunks skipped while offloading was off are still offered:
+                # stored indices have not moved. A manager that cannot write is
+                # offered no chunks, so it issues no store, and no GPU block is
+                # fenced for a transfer that would never happen.
+                for handler in self._store_handlers.values():
+                    sink = _StoreJobSink(
+                        self,
+                        handler.trigger,
+                        step=step,
+                        step_written_blocks=step_written_blocks,
+                    )
+                    handler.build_store_jobs(scheduler_output, self._req_status, sink)
+                    store_jobs |= sink.jobs
+            for bid in step_written_blocks:
+                self._block_write_step[bid] = step
 
         previous_drains = self._draining_req_ids
         self._draining_req_ids = {
@@ -1970,6 +2068,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
             offloading_enabled=self._offloading_enabled,
+            step=step,
         )
 
         # A finished request outlives its schedule slot while a handler still
@@ -2389,6 +2488,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self.manager.on_reset_flushed()
         self._job_statuses.clear()
         self._block_id_to_pending_jobs.clear()
+        # Drop pre-reset write history so post-reset stores reusing CPU slots
+        # fall back to the full compute stream (incorporating reset load fences).
+        self._block_write_step.clear()
         self._retry_drains = False
         self._draining_req_ids.clear()
         for handler in self._store_handlers.values():

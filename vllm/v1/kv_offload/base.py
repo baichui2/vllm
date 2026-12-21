@@ -811,9 +811,28 @@ class OffloadingWorker(ABC):
 
     @abstractmethod
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        write_step: int | None = None,
     ) -> bool:
-        """Async device -> offloaded medium."""
+        """Async device -> offloaded medium.
+
+        `write_step`, when provided, is a conservative upper bound on the
+        scheduler step that last wrote any source block. The transfer only
+        needs compute work up through that step (recorded via
+        `record_compute_step`) to finish before reading device memory; when
+        `None` or unrecorded, wait for all queued compute.
+        """
+
+    def record_compute_step(self, step: int) -> None:
+        """Record the current point on the compute stream for `step`.
+
+        Backends that ignore `write_step` in `submit_store` may leave this a
+        no-op.
+        """
+        return
 
     @abstractmethod
     def submit_load(

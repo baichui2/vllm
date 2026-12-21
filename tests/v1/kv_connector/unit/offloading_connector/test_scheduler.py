@@ -344,6 +344,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     )
     config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
+        num_lookahead_tokens=0,
         speculative_config=None,
         kv_transfer_config=None,
         cache_config=SimpleNamespace(
@@ -7543,12 +7544,14 @@ def test_write_access_mode_gates_store_handlers(
         )
 
     meta = scheduler.build_connector_meta(_empty_scheduler_output())
+    assert isinstance(meta, OffloadingConnectorMetadata)
 
     if writes:
         assert calls
+        assert meta.step == 1
     else:
         assert calls == []
-        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert meta.step is None
         assert meta.store_jobs == {}
         spec.manager.prepare_store.assert_not_called()
 

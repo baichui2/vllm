@@ -54,8 +54,14 @@ class CopyStream(ABC):
     """
 
     @abstractmethod
-    def wait_for_compute(self) -> None:
-        """Wait for work already queued on the device's compute stream."""
+    def wait_for_compute(self, step: int | None = None) -> None:
+        """Wait for work on the device's compute stream.
+
+        `step`, when provided, is a conservative upper bound on the compute
+        step whose writes must be visible. When a covering marker was recorded
+        via `record_compute_step`, wait only on that marker; otherwise wait for
+        all work already queued on the compute stream.
+        """
 
     @abstractmethod
     def make_compute_wait(self) -> None:
@@ -133,6 +139,9 @@ class CopyEngine(ABC):
     @abstractmethod
     def new_batch(self, num_ops: int) -> CopyBatch:
         """Allocate descriptor storage for at least `num_ops` copies."""
+
+    def record_compute_step(self, step: int) -> None:  # noqa: B027 (optional by design)
+        """Record a marker for work already queued on the compute stream."""
 
     def close(self) -> None:  # noqa: B027 (optional by design)
         """Release this engine's transport resources."""

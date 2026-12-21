@@ -7,6 +7,7 @@ CUDA/ROCm/XPU do not need engine subclasses. Platform-specific copy functions,
 including CUDA's Triton fast path, live in `platforms/`.
 """
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -44,8 +45,8 @@ class TorchCopyStream(CopyStream):
         self._start = torch.Event(enable_timing=enable_timing)
         self._end = torch.Event(enable_timing=enable_timing)
 
-    def wait_for_compute(self) -> None:
-        self._stream.wait_stream(torch.accelerator.current_stream())
+    def wait_for_compute(self, step: int | None = None) -> None:
+        self._engine.wait_for_compute(self._stream, step)
 
     def make_compute_wait(self) -> None:
         torch.accelerator.current_stream().wait_event(self._end)
@@ -90,6 +91,13 @@ class TorchCopyStream(CopyStream):
         return self._start.elapsed_time(self._end) * 1e-3
 
 
+# Upper bound on uncompleted per-step compute markers retained by
+# TorchCopyEngine. Normal engine backpressure keeps only a few steps in flight;
+# exceeding the bound drops the oldest uncompleted marker so waits on that step
+# synchronize with the next retained marker on the ordered compute stream.
+_MAX_COMPUTE_EVENTS = 64
+
+
 class TorchCopyEngine(CopyEngine):
     """Torch implementation of `CopyEngine`."""
 
@@ -97,6 +105,46 @@ class TorchCopyEngine(CopyEngine):
         self.config = config
         self.device_to_cpu = device_to_cpu
         self.ptr_dtype = config.ptr_dtype
+        # Uncompleted (step, event) markers recorded on the compute stream, in
+        # ascending step order. Completed events are popped and recycled.
+        self._compute_events: deque[tuple[int, torch.Event]] = deque()
+        self._compute_event_pool: list[torch.Event] = []
+        self._completed_step: int = 0
+
+    def _prune_completed_compute_events(self) -> None:
+        while self._compute_events and self._compute_events[0][1].query():
+            done_step, event = self._compute_events.popleft()
+            self._completed_step = done_step
+            if len(self._compute_event_pool) < _MAX_COMPUTE_EVENTS:
+                self._compute_event_pool.append(event)
+
+    def record_compute_step(self, step: int) -> None:
+        self._prune_completed_compute_events()
+        if len(self._compute_events) >= _MAX_COMPUTE_EVENTS:
+            self._compute_events.popleft()
+        event = (
+            self._compute_event_pool.pop()
+            if self._compute_event_pool
+            else torch.Event(enable_timing=False)
+        )
+        event.record(torch.accelerator.current_stream())
+        self._compute_events.append((step, event))
+
+    def wait_for_compute(self, stream: Any, step: int | None) -> None:
+        """Order `stream` after compute through `step`, or all queued compute."""
+        if step is not None:
+            self._prune_completed_compute_events()
+            if step <= self._completed_step:
+                return
+            for recorded_step, event in self._compute_events:
+                if recorded_step >= step:
+                    stream.wait_event(event)
+                    return
+        stream.wait_stream(torch.accelerator.current_stream())
+
+    def close(self) -> None:
+        self._compute_events.clear()
+        self._compute_event_pool.clear()
 
     def new_stream(self) -> CopyStream:
         return TorchCopyStream(self)

@@ -466,11 +466,15 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     def _mark_fatal(self, error: Exception) -> None:
         self._fatal = self._fatal or error
 
+    def record_compute_step(self, step: int) -> None:
+        self._engine.record_compute_step(step)
+
     def transfer_async(
         self,
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
+        write_step: int | None = None,
     ) -> bool:
         if self._fatal is not None:
             return False
@@ -499,7 +503,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_for_compute()
+        stream.wait_for_compute(write_step)
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             # assure job will start only after the previous one completes
@@ -737,12 +741,21 @@ class CPUOffloadingWorker(OffloadingWorker):
     def is_ready(self) -> bool:
         return self._endpoint.is_ready()
 
+    def record_compute_step(self, step: int) -> None:
+        self._store_handler.record_compute_step(step)
+
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        write_step: int | None = None,
     ) -> bool:
         """Async device -> CPU."""
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
-        return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
+        return self._store_handler.transfer_async(
+            job_id, device_ptrs, dst_spec, write_step=write_step
+        )
 
     def submit_load(
         self,

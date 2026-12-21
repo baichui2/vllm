@@ -5,6 +5,7 @@ import random
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import MagicMock
 
@@ -66,7 +67,7 @@ class FakeCopyStream(CopyStream):
         self.make_compute_wait_error: Exception | None = None
         self.submitted: list[tuple[CopyBatch, int]] = []
 
-    def wait_for_compute(self) -> None:
+    def wait_for_compute(self, step: int | None = None) -> None:
         self.waited_compute += 1
 
     def make_compute_wait(self) -> None:
@@ -200,6 +201,212 @@ def test_torch_stream_times_transfers_only_when_enabled(
     assert created == [{"enable_timing": enable_timing}] * 2
     expected = pytest.approx(0.004) if enable_timing else None
     assert stream.elapsed_seconds() == expected
+
+
+def test_torch_engine_step_events_wait_recycle_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TorchCopyEngine waits on the recorded step event, skips already-completed
+    steps, recycles completed events, and falls back to wait_stream when
+    step is None or unrecorded."""
+
+    class FakeEvent:
+        def __init__(self, *, enable_timing: bool = False) -> None:
+            self.enable_timing = enable_timing
+            self.completed = False
+            self.recorded_on: list[object] = []
+            created_events.append(self)
+
+        def record(self, stream) -> None:
+            self.recorded_on.append(stream)
+
+        def query(self) -> bool:
+            return self.completed
+
+    created_events: list[FakeEvent] = []
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.waited_streams: list[object] = []
+            self.waited_events: list[object] = []
+
+        def wait_stream(self, other) -> None:
+            self.waited_streams.append(other)
+
+        def wait_event(self, event) -> None:
+            self.waited_events.append(event)
+
+    compute_stream = FakeStream()
+    copy_stream = FakeStream()
+    device_module = MagicMock()
+    device_module.Stream.return_value = copy_stream
+
+    monkeypatch.setattr(torch, "Event", FakeEvent)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute_stream)
+
+    config = TorchEngineConfig(
+        device_module=device_module, copy_fn=MagicMock(), enable_timing=False
+    )
+    engine = TorchCopyEngine(config, device_to_cpu=True)
+    stream = engine.new_stream()
+    created_events.clear()  # ignore stream's own _start/_end events
+
+    # Unrecorded step or None falls back to full compute-stream wait.
+    stream.wait_for_compute(None)
+    stream.wait_for_compute(1)
+    assert copy_stream.waited_streams == [compute_stream, compute_stream]
+    assert copy_stream.waited_events == []
+
+    # Record step 1 and step 3 (skipping 2).
+    engine.record_compute_step(1)
+    ev1 = created_events[-1]
+    engine.record_compute_step(3)
+    ev3 = created_events[-1]
+    assert len(created_events) == 2
+
+    # Waiting on step 1 waits on ev1; skipped step 2 waits on ev3; future step 4
+    # falls back to wait_stream.
+    stream.wait_for_compute(1)
+    stream.wait_for_compute(2)
+    stream.wait_for_compute(4)
+    assert copy_stream.waited_events == [ev1, ev3]
+    assert len(copy_stream.waited_streams) == 3
+
+    # Once step 1 completes, waiting on step 1 issues neither wait_event nor
+    # wait_stream, and recording step 4 recycles ev1 without allocating a new event.
+    ev1.completed = True
+    stream.wait_for_compute(1)
+    assert copy_stream.waited_events == [ev1, ev3]
+    assert len(copy_stream.waited_streams) == 3
+
+    engine.record_compute_step(4)
+    assert len(created_events) == 2
+    assert len(ev1.recorded_on) == 2
+
+    # Exceeding _MAX_COMPUTE_EVENTS drops the oldest uncompleted marker (step 3);
+    # waiting on step 3 then synchronizes with the next retained marker (ev4),
+    # completed step 1 stays zero-wait, and future steps fall back to wait_stream.
+    from vllm.v1.kv_offload.cpu.engines.torch import _MAX_COMPUTE_EVENTS
+
+    ev1.completed = False
+    for s in range(5, 4 + _MAX_COMPUTE_EVENTS):
+        engine.record_compute_step(s)
+    events_before = len(copy_stream.waited_events)
+    streams_before = len(copy_stream.waited_streams)
+    # Step 1 already completed earlier -> zero-wait.
+    stream.wait_for_compute(1)
+    assert len(copy_stream.waited_events) == events_before
+    assert len(copy_stream.waited_streams) == streams_before
+    # Step 3 was dropped while uncompleted -> waits on the next retained event (step 4).
+    stream.wait_for_compute(3)
+    assert copy_stream.waited_events[-1] is ev1
+    assert len(copy_stream.waited_streams) == streams_before
+    # Future unrecorded step -> falls back to wait_stream.
+    stream.wait_for_compute(4 + _MAX_COMPUTE_EVENTS)
+    assert len(copy_stream.waited_streams) == streams_before + 1
+
+
+@contextmanager
+def _cuda_cpu_offload_worker(num_cpu_chunks: int = 4, page_size: int = 1024):
+    gpu_tensor = torch.zeros(4, page_size, dtype=torch.int8, device="cuda:0")
+    canonical = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=gpu_tensor, page_size_bytes=page_size)],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size)]
+        ],
+    )
+    endpoint = LocalCPUEndpoint(
+        kv_caches=canonical, num_cpu_chunks=num_cpu_chunks, blocks_per_chunk=1
+    )
+    worker = CPUOffloadingWorker(endpoint)
+
+    def ptrs(*block_ids: int) -> DevicePointers:
+        return resolve_device_pointers(
+            GPULoadStoreSpec(
+                list(block_ids), group_sizes=(len(block_ids),), block_indices=(0,)
+            ),
+            canonical,
+        )
+
+    try:
+        yield worker, gpu_tensor, ptrs
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_step_event_store_overlaps_later_compute_and_fences_fresh_tail() -> None:
+    """An older-step store completes while a later step is still running on the
+    compute stream, while a fresh-tail store waits for that later step."""
+    with _cuda_cpu_offload_worker(num_cpu_chunks=4) as (worker, gpu_tensor, ptrs):
+        # Warm up both store streams and descriptor pools before measuring overlap.
+        assert worker.submit_store(1, ptrs(0), CPULoadStoreSpec([0]))
+        assert worker.submit_store(2, ptrs(1), CPULoadStoreSpec([1]))
+        worker.wait({1, 2})
+        worker.get_finished()
+
+        # Step 1 writes block 0 and finishes on GPU.
+        gpu_tensor[0].fill_(11)
+        worker.record_compute_step(1)
+        torch.accelerator.synchronize()
+
+        # Step 2 runs long compute on the compute stream before writing block 1.
+        torch.cuda._sleep(int(torch.cuda.clock_rate() * 80_000))  # ~80 ms
+        gpu_tensor[1].fill_(22)
+        step2_done = torch.Event()
+        step2_done.record(torch.accelerator.current_stream())
+        worker.record_compute_step(2)
+
+        # Submit old block (step 1) then fresh block (step 2) while step 2 runs.
+        assert worker.submit_store(10, ptrs(0), CPULoadStoreSpec([0]), write_step=1)
+        assert worker.submit_store(11, ptrs(1), CPULoadStoreSpec([1]), write_step=2)
+
+        # Job 10 (write_step=1) must finish before step 2's sleep completes.
+        worker.wait({10})
+        assert not step2_done.query(), (
+            "Old-step store blocked until step 2 finished instead of overlapping"
+        )
+
+        # Job 11 (write_step=2) waits for step 2 and copies the fresh 22s.
+        worker.wait({11})
+        assert step2_done.query()
+
+        assert worker.submit_load(12, CPULoadStoreSpec([0, 1]), ptrs(2, 3))
+        worker.wait({12})
+        assert torch.equal(gpu_tensor[2], torch.full_like(gpu_tensor[2], 11))
+        assert torch.equal(gpu_tensor[3], torch.full_like(gpu_tensor[3], 22))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_post_reset_store_with_unknown_step_waits_for_flushed_load() -> None:
+    """After reset_cache() clears _block_write_step, a post-reset store tagged
+    with write_step=None must wait for make_compute_wait(flushed_loads) before
+    overwriting a reused CPU slot."""
+    with _cuda_cpu_offload_worker(num_cpu_chunks=2) as (worker, gpu_tensor, ptrs):
+        # Seed CPU slot 0 with 11s, block 1 with 22s (written at step 1).
+        gpu_tensor[0].fill_(11)
+        gpu_tensor[1].fill_(22)
+        worker.record_compute_step(1)
+        assert worker.submit_store(1, ptrs(0), CPULoadStoreSpec([0]), write_step=1)
+        worker.wait({1})
+        worker.get_finished()
+
+        # Delay compute so the H2D load reading CPU slot 0 stays in flight when
+        # the reset flush + post-reset store are submitted.
+        torch.cuda._sleep(int(torch.cuda.clock_rate() * 40_000))  # ~40 ms
+        assert worker.submit_load(2, CPULoadStoreSpec([0]), ptrs(2))
+
+        # Reset fence: make compute stream wait for load 2, then submit post-reset
+        # store 3 (write_step=None) reusing CPU slot 0.
+        worker.make_compute_wait({2})
+        assert worker.submit_store(3, ptrs(1), CPULoadStoreSpec([0]), write_step=None)
+        worker.wait({2, 3})
+
+        # Load 2 must have read the original 11s; CPU slot 0 must now hold 22s.
+        assert torch.equal(gpu_tensor[2], torch.full_like(gpu_tensor[2], 11))
+        assert worker.submit_load(4, CPULoadStoreSpec([0]), ptrs(3))
+        worker.wait({4})
+        assert torch.equal(gpu_tensor[3], torch.full_like(gpu_tensor[3], 22))
 
 
 def test_worker_shutdown_stops_setup_and_runs_both_handlers() -> None:

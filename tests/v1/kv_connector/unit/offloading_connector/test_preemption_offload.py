@@ -641,3 +641,271 @@ def test_preemption_swa_null_block_filtering(
     else:
         assert not loads
         assert peer.num_scheduled_tokens == {"peer": len(prefix) + 1}
+
+
+def test_repeated_preemption_preserves_resident_prefix_under_tight_cpu_cache(
+    request_runner,
+):
+    """Single-offer preemption admission must not evict an already-resident
+    prefix chunk under tight CPU capacity (2 slots, 3 chunks), and the accepted
+    job resolves its write_step from accepted chunks only (ignoring declined C)."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=64,
+        async_scheduling=False,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    cpu_manager = _attach_cpu_manager(runner, num_chunks=2)
+    scheduler = runner.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+
+    # First spill: 4 prompt tokens (chunk A) -> resident in slot 0.
+    runner.new_request(token_ids=[11] * 4, req_id="r1")
+    runner.run(decoded_tokens=[12], expected_stored=())
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    runner.run(decoded_tokens=[], expected_flushed=(0,), expected_stored=(0,))
+    pool.free_blocks(held)
+
+    # Resume, reload chunk A, decode chunk B (4 tokens) then chunk C (4 tokens).
+    assert scheduler.reset_prefix_cache()
+    runner.run(decoded_tokens=[13] * 4, expected_loaded=(0,), expected_stored=())
+    b_done_step = runner.connector_scheduler._step
+    runner.run(decoded_tokens=[14] * 4, expected_stored=())
+
+    # Second spill under 2-slot capacity (A resident + 1 free): accepts B and
+    # declines fresh C without evicting A; B's job retains its older write_step.
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    orig_schedule = scheduler.schedule
+    spill_records = []
+
+    def capture_schedule():
+        out = orig_schedule()
+        meta = out.kv_connector_metadata
+        if isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs:
+            spill_records.append(
+                (meta.step, set(meta.jobs_to_flush or ()), dict(meta.store_jobs))
+            )
+        return out
+
+    scheduler.schedule = capture_schedule
+    try:
+        runner.run(decoded_tokens=[], expected_flushed=(1,), expected_stored=(1,))
+    finally:
+        scheduler.schedule = orig_schedule
+        pool.free_blocks(held)
+
+    ((spill_step, flush_ids, spill_jobs),) = spill_records
+    ((jid, job),) = spill_jobs.items()
+    assert jid in flush_ids
+    assert job.write_step is not None and job.write_step <= b_done_step
+    assert spill_step is not None and job.write_step < spill_step - 1
+
+    assert scheduler.reset_prefix_cache()
+    req_status = runner.connector_scheduler._req_status["r1"]
+    keys = list(req_status.group_states[0].offload_keys[:3])
+    ctx = req_status.make_req_context()
+    assert [cpu_manager.lookup(k, ctx).name for k in keys] == ["HIT", "HIT", "MISS"]
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=(0, 1))
+
+
+def test_reset_cache_clears_block_write_step_so_post_reset_store_waits_for_flushed_load(
+    request_runner,
+):
+    """Clearing _block_write_step on reset_cache() ensures post-reset stores of
+    pre-reset blocks fall back to full compute-stream waiting (write_step=None),
+    preserving ordering behind make_compute_wait(flushed_loads)."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=64,
+        async_scheduling=False,
+        extra_config_overrides={
+            "store_trigger": "on_compute",
+            "offload_prompt_only": False,
+        },
+    )
+    _attach_cpu_manager(runner, num_chunks=8)
+    scheduler = runner.scheduler
+
+    # Step 1: r1 prefills 8 tokens -> stored to CPU chunks [0, 1], completed.
+    prefix_b = [21] * 8
+    runner.new_request(token_ids=prefix_b, req_id="r1")
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1))
+    assert scheduler.reset_prefix_cache()
+
+    # Step 2: r_active writes its prompt (8 tokens) while its store is deferred.
+    runner.new_request(token_ids=[31] * 8, req_id="r_active")
+    out_active = scheduler.schedule()
+    assert isinstance(out_active.kv_connector_metadata, OffloadingConnectorMetadata)
+    assert out_active.kv_connector_metadata.step is not None
+    # Active ON_COMPUTE store tags current step.
+    (active_job,) = out_active.kv_connector_metadata.store_jobs.values()
+    assert active_job.write_step == out_active.kv_connector_metadata.step
+    scheduler.update_from_output(
+        out_active,
+        create_model_runner_output(
+            reqs=scheduler.running,
+            token_id=5,
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs=dict.fromkeys(
+                    out_active.kv_connector_metadata.store_jobs, 1
+                )
+            ),
+        ),
+    )
+
+    # Step 3: r_load starts an async load reading CPU chunks [0, 1] (stays in flight).
+    runner.new_request(token_ids=prefix_b + [9], req_id="r_load")
+    out_load = scheduler.schedule()
+    assert isinstance(out_load.kv_connector_metadata, OffloadingConnectorMetadata)
+    (load_jid,) = out_load.kv_connector_metadata.load_jobs.keys()
+    scheduler.update_from_output(
+        out_load,
+        create_model_runner_output(
+            reqs=scheduler.running,
+            token_id=6,
+            kv_connector_worker_meta=OffloadingWorkerMetadata(),
+        ),
+    )
+
+    # Reset connector cache while load_jid is still in flight -> CPU chunks
+    # become reusable and load_jid is scheduled to flush on the next step.
+    runner.connector_scheduler.reset_cache()
+
+    # Next step: load_jid is flushed and r_active re-stores its pre-reset prompt
+    # blocks into the reused CPU slots -> write_step MUST be None (full wait).
+    out_post = scheduler.schedule()
+    meta_post = out_post.kv_connector_metadata
+    assert isinstance(meta_post, OffloadingConnectorMetadata)
+    assert load_jid in (meta_post.jobs_to_flush or set())
+    assert meta_post.store_jobs
+    for job in meta_post.store_jobs.values():
+        assert job.write_step is None
+
+
+def test_step_tag_tracks_prefix_cache(request_runner):
+    """Prefix-hit blocks retain their original writer's step across requests."""
+    runner = request_runner(
+        block_size=4,
+        blocks_per_chunk=2,
+        num_gpu_blocks=32,
+        async_scheduling=False,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    _attach_cpu_manager(runner, num_chunks=16)
+    scheduler = runner.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+
+    # r1 writes prefix blocks 0..1 on step 1, then finishes.
+    prefix = [42] * 8
+    runner.new_request(token_ids=prefix, req_id="r1")
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=())
+
+    # r2 hits GPU prefix cache on blocks 0..1 (9th token keeps both cached) and
+    # decodes into block 2; preempting spills chunk 0 with r1's original step.
+    runner.new_request(token_ids=prefix + [9], req_id="r2")
+    runner.run(decoded_tokens=[1, 2, 3, 4], expected_stored=())
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    out = scheduler.schedule()
+    assert out.preempted_req_ids == {"r2"}
+    meta = out.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    ((jid, job),) = meta.store_jobs.items()
+    assert jid in (meta.jobs_to_flush or set())
+    assert job.write_step == 1
+    assert meta.step is not None and job.write_step < meta.step - 1
+    pool.free_blocks(held)
+
+
+def test_ordinary_async_decode_preserves_prompt_block_write_step(request_runner):
+    """Without speculative decoding, ordinary in-flight async prefill/decode
+    tokens must not retag already-written prompt blocks on the next decode step."""
+    runner = request_runner(
+        block_size=4,
+        blocks_per_chunk=2,
+        num_gpu_blocks=32,
+        async_scheduling=True,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    _attach_cpu_manager(runner, num_chunks=16)
+    scheduler = runner.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+
+    # Step 1: prefill 8 tokens (blocks 0..1 -> write_step=1), kept in flight.
+    runner.new_request(token_ids=[9] * 8, req_id="r1")
+    out1 = scheduler.schedule()
+    assert isinstance(out1.kv_connector_metadata, OffloadingConnectorMetadata)
+    prefill_step = out1.kv_connector_metadata.step
+    assert prefill_step == 1
+
+    # Step 2: decode 1 token into new block 2 while step 1 is still in flight.
+    out2 = scheduler.schedule()
+    assert isinstance(out2.kv_connector_metadata, OffloadingConnectorMetadata)
+    assert out2.kv_connector_metadata.step == 2
+
+    # Drain steps 1 and 2, fill block 2, then preempt so chunk 0 (blocks 0..1)
+    # is spilled; its write_step must remain prefill_step (1), not 2.
+    for out, tok in ((out1, 1), (out2, 2)):
+        scheduler.update_from_output(
+            out,
+            create_model_runner_output(
+                reqs=scheduler.running,
+                token_id=tok,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(),
+            ),
+        )
+    for tok in (3, 4, 5):
+        out_d = scheduler.schedule()
+        scheduler.update_from_output(
+            out_d,
+            create_model_runner_output(
+                reqs=scheduler.running,
+                token_id=tok,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(),
+            ),
+        )
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    out_pre = scheduler.schedule()
+    assert out_pre.preempted_req_ids == {"r1"}
+    meta_pre = out_pre.kv_connector_metadata
+    assert isinstance(meta_pre, OffloadingConnectorMetadata)
+    ((_, job),) = meta_pre.store_jobs.items()
+    assert job.write_step == prefill_step
+    pool.free_blocks(held)
+
+
+def test_async_spec_in_flight_tokens_cover_previous_block_write_step(request_runner):
+    """Conservative window unit test: when speculative decoding is enabled and
+    in-flight tokens span a block boundary, _collect_step_written_blocks retags
+    the earlier block to the current step so rejected-draft rewrites are fenced."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=32,
+        async_scheduling=True,
+        speculative_config=SpeculativeConfig(model="ngram", num_speculative_tokens=2),
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    _attach_cpu_manager(runner, num_chunks=16)
+    scheduler = runner.scheduler
+    # Step 1: prefill 6 tokens (blocks 0, 1).
+    runner.new_request(token_ids=[7] * 6, req_id="spec")
+    out1 = scheduler.schedule()
+    assert isinstance(out1.kv_connector_metadata, OffloadingConnectorMetadata)
+    step1 = out1.kv_connector_metadata.step
+    assert step1 == 1
+    req = scheduler.running[0]
+    req_status = runner.connector_scheduler._req_status["spec"]
+    b0, b1 = req_status.group_states[0].block_ids[:2]
+    assert runner.connector_scheduler._block_write_step[b0] == 1
+    assert runner.connector_scheduler._block_write_step[b1] == 1
+
+    # Simulate async in-flight optimism where num_computed_tokens moved past
+    # block 0's boundary (token 4) while 2 draft tokens remain in flight.
+    req.num_computed_tokens = 5
+    req.num_in_flight_tokens = 2
+    out2 = scheduler.schedule()
+    assert isinstance(out2.kv_connector_metadata, OffloadingConnectorMetadata)
+    step2 = out2.kv_connector_metadata.step
+    assert step2 == 2
+    # start_tok = 5 - 2 = 3 -> block 0 (b0) is conservatively updated to step 2.
+    assert runner.connector_scheduler._block_write_step[b0] == 2
+    assert runner.connector_scheduler._block_write_step[b1] == 2

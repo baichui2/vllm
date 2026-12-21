@@ -67,6 +67,9 @@ class TransferJob:
     dst_spec: LoadStoreSpec
     # Load only: completed before this step's forward pass.
     sync: bool = False
+    # Store only: last scheduler step that wrote any source block of this job,
+    # or None when unknown (wait for all queued compute).
+    write_step: int | None = None
 
 
 @dataclass(slots=True)
@@ -102,6 +105,8 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     jobs_to_flush: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
+    # Monotonic scheduler step ID for recording per-step compute events.
+    step: int | None = None
 
 
 @dataclass

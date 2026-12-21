@@ -40,6 +40,11 @@ class _StoreJob(NamedTuple):
     job_id: int
     src_spec: GPULoadStoreSpec
     dst_spec: LoadStoreSpec
+    write_step: int | None = None
+
+
+def _store_job_sort_key(job: _StoreJob) -> tuple[bool, int, int]:
+    return (job.write_step is None, job.write_step or 0, job.job_id)
 
 
 class OffloadingConnectorWorker:
@@ -200,16 +205,25 @@ class OffloadingConnectorWorker:
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
+            flushed.append(
+                _StoreJob(job_id, entry.src_spec, entry.dst_spec, entry.write_step)
+            )
+        # Submit jobs with older write-step dependencies first so serialized
+        # store handlers can overlap independent transfers with queued compute.
+        flushed.sort(key=_store_job_sort_key)
 
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
+            flushed_deferred: list[_StoreJob] = []
             unflushed_deferred: list[_StoreJob] = []
             for job in deferred:
                 if job.job_id in jobs_to_flush:
-                    self._submit_store(job)
+                    flushed_deferred.append(job)
                 else:
                     unflushed_deferred.append(job)
+            flushed_deferred.sort(key=_store_job_sort_key)
+            for job in flushed_deferred:
+                self._submit_store(job)
 
             # Loads may still be reading chunks that stores reuse after a reset.
             flushed_loads = jobs_to_flush & self._load_jobs.keys()
@@ -229,7 +243,9 @@ class OffloadingConnectorWorker:
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
+        if not self.worker.submit_store(
+            job.job_id, device_ptrs, job.dst_spec, write_step=job.write_step
+        ):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
@@ -268,6 +284,12 @@ class OffloadingConnectorWorker:
             self.worker.wait(sync_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
+        if (
+            self.worker is not None
+            and self._is_store_writer
+            and metadata.step is not None
+        ):
+            self.worker.record_compute_step(metadata.step)
         for job_id, entry in metadata.store_jobs.items():
             if not self._is_store_writer:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
@@ -278,7 +300,7 @@ class OffloadingConnectorWorker:
             # to token sampling, thereby avoiding delays to token generation.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
-                _StoreJob(job_id, entry.src_spec, entry.dst_spec)
+                _StoreJob(job_id, entry.src_spec, entry.dst_spec, entry.write_step)
             )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
