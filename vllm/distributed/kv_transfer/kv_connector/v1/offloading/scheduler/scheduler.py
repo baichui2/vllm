@@ -339,7 +339,10 @@ class _StoreJobSink:
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
         self.jobs[job_id] = TransferJob(
-            req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
+            req_id=req_id,
+            src_spec=src_spec,
+            dst_spec=dst_spec,
+            submit_before_forward=(self._trigger is StoreTrigger.ON_PREEMPTION),
         )
 
 
@@ -2528,10 +2531,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 drain_status = self._req_status.get(req_id)
                 if drain_status is None:
                     continue
+                # Only ON_COMPUTE and ON_HIT drain.
                 limit = (
                     None
                     if drain_status.req.resumable
-                    else drain_status.offload_token_limit
+                    else drain_status.offload_token_limit_for(StoreTrigger.ON_COMPUTE)
                 )
                 for config_group_idx, group_state in enumerate(
                     drain_status.group_states
@@ -2541,10 +2545,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         group_config = self.config.kv_group_configs[config_group_idx]
                         # A handoff can still read the block containing the
                         # partial prompt tail after the request finishes.
-                        limit_chunks = (
-                            cdiv(limit, group_config.tokens_per_chunk)
-                            if self.config.supports_partial_tail
-                            else limit // group_config.tokens_per_chunk
+                        limit_chunks = drain_status.offload_chunk_limit(
+                            limit, group_config.tokens_per_chunk
                         )
                         end = min(end, limit_chunks * blocks_per_chunk)
                     block_ids = group_state.block_ids
@@ -2635,11 +2637,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         job_id = self._generate_job_id()
         req_status = self._req_status[req_id]
-        # a store can only be issued when no load is pending.
+        # A store can only be issued when no async load is pending;
+        # sync loads and concurrent stores may coexist.
         if req_status.transfer_jobs:
-            any_jid = next(iter(req_status.transfer_jobs))
-            any_job = self._job_statuses[any_jid]
-            assert any_job.is_store or any_job.is_sync_load
+            assert all(
+                self._job_statuses[jid].is_store or self._job_statuses[jid].is_sync_load
+                for jid in req_status.transfer_jobs
+            )
         req_status.transfer_jobs.add(job_id)
 
         # Watch blocks that may be evicted or reused before request finish.
@@ -2788,9 +2792,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
             if not jobs_to_flush:
                 continue
-            any_jid = next(iter(jobs_to_flush))
-            any_job = self._job_statuses[any_jid]
-            assert any_job.is_store or any_job.is_sync_load
+            assert all(
+                self._job_statuses[jid].is_store or self._job_statuses[jid].is_sync_load
+                for jid in jobs_to_flush
+            )
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
 
         # Fence stores whose source blocks may be written in this step.

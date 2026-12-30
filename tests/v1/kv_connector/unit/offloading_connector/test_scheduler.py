@@ -9319,33 +9319,71 @@ class _IndexCountingList(list):
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize(
+    ("store_trigger", "heterogeneous_hybrid"),
+    [
+        ("on_compute", False),
+        ("on_compute", True),
+        (["on_compute", "on_preemption"], False),
+        (["on_compute", "on_preemption"], True),
+    ],
+    ids=[
+        "on_compute",
+        "on_compute_heterogeneous_hybrid",
+        "combined_swa",
+        "combined_heterogeneous_hybrid",
+    ],
+)
 def test_stale_block_scan_stops_at_offload_token_limit(
-    request_runner, async_scheduling: bool
+    request_runner,
+    async_scheduling: bool,
+    store_trigger: str | list[str],
+    heterogeneous_hybrid: bool,
 ):
-    """With offload_prompt_only, no decode block is ever stored, so the stale
-    sliding-window block scan must not re-read a decoding request's decode
-    blocks on every step, which costs reads quadratic in its decode length.
+    """With offload_prompt_only, no decode block is stored by on_compute, so
+    the stale sliding-window block scan must stay bounded instead of costing
+    reads quadratic in decode length.
     """
     block_size = 4
-    num_prompt_blocks = 3
     num_decode_blocks = 64
+    swa_group = make_kv_cache_group(
+        ["swa"],
+        sliding_window_layer(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=2 * block_size,
+        ),
+    )
+    if heterogeneous_hybrid:
+        kv_cache_groups = [
+            make_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=4 * block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            swa_group,
+        ]
+        # 28 tokens is unaligned to the 16-token full-attention block size.
+        prompt_tokens = 28
+    else:
+        kv_cache_groups = [swa_group]
+        prompt_tokens = 3 * block_size
+
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=200,
         async_scheduling=async_scheduling,
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["layer0"],
-                sliding_window_layer(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                    sliding_window=2 * block_size,
-                ),
-            ),
-        ],
-        extra_config_overrides={"offload_prompt_only": True},
+        kv_cache_groups=kv_cache_groups,
+        extra_config_overrides={
+            "store_trigger": store_trigger,
+            "offload_prompt_only": True,
+        },
     )
     runner.manager.prepare_store.side_effect = (
         lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
@@ -9356,18 +9394,42 @@ def test_stale_block_scan_stops_at_offload_token_limit(
         if block_ids:
             return
         (req_status,) = runner.connector_scheduler._req_status.values()
-        (group_state,) = req_status.group_states
-        group_state.block_ids = _IndexCountingList(group_state.block_ids)
-        block_ids.append(group_state.block_ids)
+        swa_state = req_status.group_states[-1]
+        swa_state.block_ids = _IndexCountingList(swa_state.block_ids)
+        block_ids.append(swa_state.block_ids)
 
-    runner.new_request(token_ids=[0] * block_size * num_prompt_blocks)
-    runner.run(
-        decoded_tokens=[0] * block_size * num_decode_blocks,
-        expected_stored=(0, 1, 2),
-        post_step_fn=count_block_id_reads,
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    decoded_tokens = [0] * block_size * num_decode_blocks
+    if heterogeneous_hybrid:
+        runner._run(
+            decoded_tokens=decoded_tokens,
+            complete_transfers=True,
+            post_step_fn=count_block_id_reads,
+        )
+        (req_status,) = runner.connector_scheduler._req_status.values()
+        assert (
+            runner.connector_scheduler._store_handlers[
+                StoreTrigger.ON_COMPUTE
+            ].first_live_chunk_idx(req_status, 1)
+            is None
+        )
+    else:
+        runner.run(
+            decoded_tokens=decoded_tokens,
+            expected_stored=(0, 1, 2),
+            post_step_fn=count_block_id_reads,
+        )
+
+    # With on_preemption, each step with write candidates scans only the spill
+    # window slack (at most 2 * max_chunk_blocks + 3 SWA blocks per decode
+    # block) rather than O(decode).
+    max_chunk_blocks = 4 if heterogeneous_hybrid else 1
+    max_reads = (
+        num_decode_blocks
+        if store_trigger == "on_compute"
+        else (2 * max_chunk_blocks + 3) * num_decode_blocks
     )
-
-    assert block_ids[0].num_index_reads < num_decode_blocks
+    assert block_ids[0].num_index_reads < max_reads
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])

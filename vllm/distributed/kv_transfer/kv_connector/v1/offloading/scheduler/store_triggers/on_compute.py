@@ -157,6 +157,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         next_idxs = self._next_stored_chunk_idxs.get(req_status.req.request_id)
         if next_idxs is None:
             return 0
+        first = next_idxs[config_group_idx]
         # The final SWA tail at finish can start below the stored progress.
         tail_start = final_swa_tail_start_chunk(
             self._config,
@@ -164,9 +165,17 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             config_group_idx,
             self._decode_alignments[config_group_idx],
         )
-        if tail_start is None:
-            return next_idxs[config_group_idx]
-        return min(next_idxs[config_group_idx], tail_start)
+        if tail_start is not None:
+            first = min(first, tail_start)
+        if not req_status.req.resumable:
+            limit = req_status.offload_token_limit_for(self.trigger)
+            if limit is not None:
+                limit_chunks = req_status.offload_chunk_limit(
+                    limit, self._tokens_per_chunk[config_group_idx]
+                )
+                if first >= limit_chunks:
+                    return None
+        return first
 
     @staticmethod
     def _advance_stored_idx(
@@ -326,7 +335,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         limit = (
             req_status.max_offload_tokens
             if req.resumable
-            else req_status.offload_token_limit
+            else req_status.offload_token_limit_for(self.trigger)
         )
         if limit is not None and next_tokens > limit:
             next_tokens = sys.maxsize

@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
+    StoreTrigger,
     SupportsChunkSelection,
 )
 from vllm.v1.request import Request, RequestStatus
@@ -627,6 +628,16 @@ def final_swa_tail_start_chunk(
             committed_num_tokens(req_status.req, req_status.req.num_computed_tokens)
         ),
     )
+    if not req_status.req.resumable:
+        limit = req_status.offload_token_limit_for(StoreTrigger.ON_COMPUTE)
+        if (
+            limit is not None
+            and limit <= req_status.req.num_prompt_tokens
+            and num_chunks >= limit // group_config.tokens_per_chunk
+        ):
+            # Once storable chunks reach an in-prompt limit, the request
+            # finishes at the prompt horizon and revisits no tail.
+            return None
     return _segment_start_chunk(config.blocks_per_chunk, alignment_blocks, num_chunks)
 
 

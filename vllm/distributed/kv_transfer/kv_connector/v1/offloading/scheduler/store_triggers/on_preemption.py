@@ -81,7 +81,8 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             return 0
         groups = self._config.kv_group_configs
         num_tokens = req_status.num_offloadable_tokens(
-            committed_num_tokens(req, req.num_computed_tokens)
+            committed_num_tokens(req, req.num_computed_tokens),
+            trigger=self.trigger,
         )
         # The spill ends at most this far below its tokens: it rounds them down to
         # the chunks of each group, and then to the largest chunk.
@@ -121,14 +122,6 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             req_status = req_states.get(req_id)
             if req_status is None:
                 continue
-            if req_status.transfer_jobs:
-                logger.debug(
-                    "Request %s: skipping preemption spill while %d "
-                    "transfer job(s) are in flight",
-                    req_id,
-                    len(req_status.transfer_jobs),
-                )
-                continue
             committed_tokens = committed_num_tokens(req_status.req, computed_tokens)
             if committed_tokens <= 0:
                 continue
@@ -153,7 +146,9 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         sink: StoreJobSink,
     ) -> None:
         req_id = req_status.req.request_id
-        num_offloadable = req_status.num_offloadable_tokens(computed_tokens)
+        num_offloadable = req_status.num_offloadable_tokens(
+            computed_tokens, trigger=self.trigger
+        )
         if self._config.supports_handoff:
             # Attention KV is reusable only up to a recurrent state, so spill
             # up to the latest one that Core still caches.
